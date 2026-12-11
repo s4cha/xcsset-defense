@@ -85,16 +85,25 @@ SCAN_ROOT="${SCAN_ROOT%/}"
 # Where to look for Git repos / Xcode projects / zips. iCloud Drive lives under ~/Library (which is
 # skipped for speed), so it's added explicitly whenever the user's home folder is being scanned.
 ICLOUD_DRIVE="$USER_HOME/Library/Mobile Documents/com~apple~CloudDocs"
+# iCloud Drive's sync staging area: files being downloaded/uploaded sit here first (as
+# content-<id>.xcodeproj/item/project.pbxproj etc.), which is where antivirus alerts often point.
+ICLOUD_STAGING="$USER_HOME/Library/Application Support/CloudDocs/session"
+# iCloud's download caches (iCloud Drive is com.apple.bird; other apps that sync through iCloud
+# have sibling folders): file contents stored as nameless blobs (Assets/<UUID>.<hash>), so they
+# can only be recognized by what's inside them.
+ICLOUD_CACHE="$USER_HOME/Library/Caches/CloudKit"
 SCAN_ROOTS=("$SCAN_ROOT")
 SCAN_LABEL="$SCAN_ROOT"
 case "$USER_HOME/" in
   "$SCAN_ROOT"/*)
-    if [ -d "$ICLOUD_DRIVE" ]; then SCAN_ROOTS+=("$ICLOUD_DRIVE"); SCAN_LABEL="$SCAN_ROOT + iCloud Drive"; fi ;;
+    if [ -d "$ICLOUD_DRIVE" ]; then SCAN_ROOTS+=("$ICLOUD_DRIVE"); SCAN_LABEL="$SCAN_ROOT + iCloud Drive"; fi
+    [ -d "$ICLOUD_STAGING" ] && SCAN_ROOTS+=("$ICLOUD_STAGING")
+    [ -d "$ICLOUD_CACHE" ] && SCAN_ROOTS+=("$ICLOUD_CACHE") ;;
 esac
 
 # Folders protected by macOS privacy controls (TCC). Without permission, reading them fails
 # silently, so they're checked up front and reported instead of quietly skipped.
-PROTECTED_DIRS=("$USER_HOME/Desktop" "$USER_HOME/Documents" "$USER_HOME/Downloads" "$ICLOUD_DRIVE")
+PROTECTED_DIRS=("$USER_HOME/Desktop" "$USER_HOME/Documents" "$USER_HOME/Downloads" "$ICLOUD_DRIVE" "$ICLOUD_STAGING" "$ICLOUD_CACHE")
 if [ -n "${XCSSET_GUARD_APP:-}" ]; then FDA_APP="XCSSET Guard"; else FDA_APP="the app you run this from (e.g. Terminal)"; fi
 
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -153,6 +162,7 @@ PRUNE_NAMES="Library .Trash xcsset-quarantine node_modules Movies Music Pictures
 
 # ---------------------------------------------------------------- helpers
 FINDINGS=()          # "kind|path|reason"
+FIX_FAILS=0
 INFO_COUNT=0
 
 hdr()  { printf '\n== %s\n' "$1"; }
@@ -192,6 +202,71 @@ app_sig_problem() {
   fi
 }
 
+xcodeproj_of() {   # nearest enclosing *.xcodeproj folder of a path (the path itself if none)
+  local d="$1"
+  while [ "$d" != / ] && [ -n "$d" ]; do
+    case "$d" in *.xcodeproj) printf '%s' "$d"; return;; esac
+    d="$(dirname "$d")"
+  done
+  printf '%s' "$1"
+}
+
+# Rewrites a project.pbxproj without the malware's build step, keeping everything else.
+# pbxproj strings are single-line (newlines are escaped as \n), so each "key = value;" line is checked:
+#   pass 1: inside a value, drop only the script lines that decode hidden code and run it;
+#   pass 2 (only if still infected): empty every value that decodes hidden code (v40 splits the
+#           payload over a build setting and a legacy "external build tool" target).
+PBX_CLEAN_AWK='
+function decodes(s) { return s ~ /xxd[ \t]+-p[ \t]+-r|base64[ \t]+(-d|-D|--decode)/ }
+function runs(s)    { return s ~ /\|[ \t]*(\/bin\/)?(ba|z)?sh([^a-zA-Z_]|$)/ || (s ~ /curl/ && index(s, ">/dev/null 2>&1")) }
+function bad(s)     { return decodes(s) && runs(s) }
+{
+  i = index($0, " = ")
+  if (i == 0 || $0 !~ /;[ \t]*$/) { print; next }
+  key = substr($0, 1, i - 1); val = substr($0, i + 3); sub(/;[ \t]*$/, "", val)
+  if (mode == 1 && !bad(val))     { print; next }
+  if (mode == 2 && !decodes(val)) { print; next }
+  note = (key ~ /shellScript$/) ? "# XCSSET payload removed by XCSSET Guard" : ""
+  kept = ""
+  if (mode == 1 && val ~ /^".*"$/) {
+    n = split(substr(val, 2, length(val) - 2), part, /\\n/)
+    for (k = 1; k <= n; k++) {
+      if (bad(part[k])) continue
+      kept = (kept == "" ? part[k] : kept "\\n" part[k])
+    }
+    if (bad(kept) || kept ~ /^(\\n)*$/) kept = ""
+  }
+  sub(/(\\n)+$/, "", kept)
+  if (kept != "" && note != "") kept = kept "\\n" note
+  if (kept == "") kept = note
+  print key " = \"" kept "\";"
+  changed++
+}
+END { exit changed ? 0 : 1 }'
+
+disinfect_pbx() {   # $1 = project.pbxproj; backs it up to quarantine, then cleans it in place
+  local f="$1" bak="$QDIR$1" mode tmp
+  [ -f "$f" ] || { echo "       (already gone)"; return 0; }
+  mkdir -p "$(dirname "$bak")" && cp -p "$f" "$bak" || { FIX_FAILS=$((FIX_FAILS+1)); echo "       FAILED to back up; left unchanged"; return 1; }
+  printf '%s\t%s\t(backup of infected project.pbxproj)\n' "$f" "$bak" >> "$QDIR/MANIFEST.tsv"
+  tmp="$(mktemp)"
+  for mode in 1 2; do
+    awk -v mode="$mode" "$PBX_CLEAN_AWK" "$f" > "$tmp"
+    cat "$tmp" > "$f"   # same file (keeps permissions; iCloud uploads the clean version)
+    if ! pbx_suspicious "$(cat "$f")"; then
+      if plutil -lint "$f" >/dev/null 2>&1; then
+        rm -f "$tmp"; echo "       cleaned (original backed up to $bak)"
+        [ "$mode" -eq 2 ] && echo "       Some build settings were emptied: check the project still builds."
+        return 0
+      fi
+      break
+    fi
+  done
+  cat "$bak" > "$f"; rm -f "$tmp"; FIX_FAILS=$((FIX_FAILS+1))
+  echo "       FAILED: couldn't clean it safely; left unchanged. Revert it with git or restore a clean copy."
+  return 1
+}
+
 prune_expr() {   # builds: ( -name A -o -name B ... ) -prune
   local first=1 n
   printf '(\n'
@@ -224,8 +299,18 @@ plist_program() {  # prints the program a launchd plist runs
 quarantine() {   # move a path into $QDIR, preserving its full path; record in manifest
   local src="$1" dest="$QDIR$1"
   if [ ! -e "$src" ] && [ ! -L "$src" ]; then echo "       (already gone)"; return 0; fi
-  if ! mkdir -p "$(dirname "$dest")" 2>/dev/null || ! mv "$src" "$dest" 2>/dev/null; then
-    echo "       FAILED to move (try again with sudo): $src"; return 1
+  local err
+  if ! err="$(mkdir -p "$(dirname "$dest")" 2>&1 && mv "$src" "$dest" 2>&1)"; then
+    FIX_FAILS=$((FIX_FAILS+1))
+    echo "       FAILED to move: ${err:-unknown error}"
+    case "$err" in *"not permitted"*)
+      if [ "$IS_ROOT" -eq 1 ]; then
+        echo "       (macOS blocks admin access to this folder; fix it without sudo, from an app with Full Disk Access)"
+      else
+        echo "       (give Full Disk Access to $FDA_APP, or try again with sudo)"
+      fi ;;
+    esac
+    return 1
   fi
   find "$dest" -type f -exec chmod a-x {} + 2>/dev/null
   printf '%s\t%s\n' "$src" "$dest" >> "$QDIR/MANIFEST.tsv"
@@ -240,7 +325,7 @@ if [ "$MODE" = apply ]; then
   # Fix exactly what the caller (the app) selected from an earlier scan.
   ASSUME_YES=1
   while IFS="$(printf '\t')" read -r k p r; do
-    case "$k" in proc|file|app|rc|launchd|hook|update|zip|pref|xprotect) FINDINGS+=("$k|$p|$r") ;; esac
+    case "$k" in proc|file|app|rc|launchd|hook|update|zip|pref|xprotect|pbx|cloudtmp) FINDINGS+=("$k|$p|$r") ;; esac
   done < "$APPLY_FILE"
   echo "Applying ${#FINDINGS[@]} selected fix(es)."
   [ "${#FINDINGS[@]}" -eq 0 ] && exit 0
@@ -477,18 +562,48 @@ hdr "10. Xcode projects under $SCAN_LABEL"
 PBX_HITS=0
 while IFS= read -r -d '' p; do
   if pbx_suspicious "$(cat "$p" 2>/dev/null)"; then
-    flag pbx "$p" "build phase decodes hidden code and runs it (revert from git or a clean copy)"
+    case "$p" in
+      "$ICLOUD_STAGING"/*)
+        # iCloud's temporary copy: cleaning it is pointless, iCloud downloads it again until the
+        # project itself is cleaned in iCloud Drive (here, or on the other device that has it).
+        flag cloudtmp "$(xcodeproj_of "$p")" "iCloud Drive is syncing an infected Xcode project (this is its temporary copy). It comes back until the project itself is cleaned in iCloud Drive, here or on another Mac using this Apple Account" ;;
+      "$ICLOUD_DRIVE"/*)
+        flag pbx "$p" "build phase decodes hidden code and runs it. Stored in iCloud Drive, so it syncs to your other devices" ;;
+      *)
+        flag pbx "$p" "build phase decodes hidden code and runs it" ;;
+    esac
     PBX_HITS=$((PBX_HITS+1))
   fi
 done < <(find "${SCAN_ROOTS[@]}" "${PRUNE_ARGS[@]}" -o -type f -name project.pbxproj -print0 2>/dev/null)
+# iCloud's download cache has no file names, so look inside: a quick grep for the decode step,
+# then the full check on the few files that have it.
+if [ -d "$ICLOUD_CACHE" ] && ls "$ICLOUD_CACHE" >/dev/null 2>&1; then
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if pbx_suspicious "$(cat "$f" 2>/dev/null)"; then
+      flag cloudtmp "$f" "iCloud's download cache holds a copy of an infected Xcode project. It comes back until the project itself is cleaned in iCloud Drive, here or on another Mac using this Apple Account"
+      PBX_HITS=$((PBX_HITS+1))
+    fi
+  done < <(find "$ICLOUD_CACHE" -type f -size -5M -print0 2>/dev/null \
+             | xargs -0 grep -laE 'xxd[[:space:]]+-p[[:space:]]+-r|base64[[:space:]]+(-d|-D|--decode)' 2>/dev/null)
+fi
 [ "$PBX_HITS" -eq 0 ] && ok "none"
 
 # ================================================================ 10b. Git history of Xcode projects
 # An infected project that was committed (and maybe pushed) comes back on the next checkout or clone.
 hdr "10b. Git history (all branches) of repos under $SCAN_LABEL"
 HIST_HITS=0; HIST_REPOS=0
-while IFS= read -r -d '' g; do
+# This can take minutes with hundreds of repos, so progress is shown: every repo in the app
+# ("   ..  " lines are drawn as live status), every 25 repos on the command line.
+GIT_DIRS=()
+while IFS= read -r -d '' g; do GIT_DIRS+=("$g"); done \
+  < <(find "${SCAN_ROOTS[@]}" "${PRUNE_ARGS[@]}" -o -type d -name .git -print0 2>/dev/null)
+if [ -n "${XCSSET_GUARD_APP:-}" ]; then HIST_STEP=1; else HIST_STEP=25; fi
+for g in ${GIT_DIRS[@]+"${GIT_DIRS[@]}"}; do
   r="$(dirname "$g")"; HIST_REPOS=$((HIST_REPOS+1))
+  if [ $((HIST_REPOS % HIST_STEP)) -eq 0 ] || [ "$HIST_REPOS" -eq 1 ]; then
+    printf '   ..  %d/%d repos: %s\n' "$HIST_REPOS" "${#GIT_DIRS[@]}" "${r##*/}"
+  fi
   commits="$(git -C "$r" log --all --format='%h' -G 'xxd -p -r|base64 (-d|-D|--decode)' -- '*.pbxproj' 2>/dev/null)"
   [ -n "$commits" ] || continue
   for c in $commits; do
@@ -501,7 +616,7 @@ while IFS= read -r -d '' g; do
     flag githist "$r @ $c" "infected Xcode project committed ($(git -C "$r" show -s --format='%ad' --date=short "$c")) in $bad; on branches: ${where:-none}"
     HIST_HITS=$((HIST_HITS+1)); break
   done
-done < <(find "${SCAN_ROOTS[@]}" "${PRUNE_ARGS[@]}" -o -type d -name .git -print0 2>/dev/null)
+done
 [ "$HIST_HITS" -eq 0 ] && ok "none ($HIST_REPOS repos checked)"
 
 # ================================================================ 11. zipped Xcode projects
@@ -684,6 +799,12 @@ for entry in "${FINDINGS[@]}"; do
       fi ;;
     file|app|hook|zip)
       confirm "move to quarantine?" && quarantine "$path" ;;
+    cloudtmp)
+      if confirm "move iCloud's temporary/cached copy to quarantine?"; then
+        quarantine "$path"
+        echo "       Also clean the project itself in iCloud Drive (scan with Full Disk Access to find it)"
+        echo "       and check other Macs on this Apple Account, or iCloud will download it again."
+      fi ;;
     pref)
       if confirm "move this preference file to quarantine?"; then
         quarantine "$path"
@@ -723,7 +844,8 @@ for entry in "${FINDINGS[@]}"; do
       else
         echo "       needs sudo to re-enable"
       fi ;;
-    pbx) echo "       Not touched automatically: revert this file with git or restore a clean copy." ;;
+    pbx)
+      confirm "remove the malicious build step from this project (original backed up)?" && disinfect_pbx "$path" ;;
     c2)  echo "       Review the lines above: quit the program named, block the server, or restore from a clean backup." ;;
   esac
 done
@@ -733,5 +855,9 @@ echo
 echo "   Done. Quarantined items + MANIFEST.tsv: $QDIR"
 echo "   To restore one: mv <quarantine path> <original path> (see MANIFEST.tsv)."
 echo "   Then: reboot, change passwords saved in your browsers, and update macOS, Xcode and Chrome."
+if [ "$FIX_FAILS" -gt 0 ]; then
+  echo "   $FIX_FAILS fix(es) FAILED: see above."
+  exit 1
+fi
 [ "$MODE" = apply ] && exit 0
 exit 1

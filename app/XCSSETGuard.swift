@@ -17,6 +17,8 @@ struct Check: Identifiable {
     let title: String
     var state: CheckState = .running
     var notes: [String] = []
+    /// Live status while the check runs (e.g. "120/382 repos: MyApp"); cleared when it ends.
+    var progress: String? = nil
 }
 
 struct Finding: Identifiable, Hashable {
@@ -26,7 +28,7 @@ struct Finding: Identifiable, Hashable {
     let reason: String
 
     /// Kinds the script can fix itself; everything else needs a human decision.
-    static let fixableKinds: Set<String> = ["proc", "file", "app", "rc", "launchd", "hook", "update", "zip", "pref", "xprotect"]
+    static let fixableKinds: Set<String> = ["proc", "file", "app", "rc", "launchd", "hook", "update", "zip", "pref", "xprotect", "pbx", "cloudtmp"]
     var fixable: Bool { Finding.fixableKinds.contains(kind) }
 
     var kindLabel: String {
@@ -39,6 +41,7 @@ struct Finding: Identifiable, Hashable {
         case "hook": return "Git hook"
         case "pbx": return "Xcode project"
         case "zip": return "Zipped Xcode project"
+        case "cloudtmp": return "iCloud sync copy"
         case "update": return "Update setting"
         case "xprotect": return "XProtect"
         case "pref": return "Preference file"
@@ -61,7 +64,8 @@ struct Finding: Identifiable, Hashable {
         case "update": return "Turn back on"
         case "xprotect": return "Download the latest malware definitions"
         case "pref": return "Move to quarantine and reload preferences"
-        case "pbx": return "Fix manually: revert with git or restore a clean copy"
+        case "pbx": return "Remove the malicious build step (original backed up)"
+        case "cloudtmp": return "Move iCloud's temporary copy to quarantine; also clean the project itself"
         case "sig": return "Fix manually: delete it and reinstall from the official site"
         case "browser": return "Fix manually: quit it, reinstall it, change saved passwords"
         case "dock": return "Fix manually: drag it out of the Dock"
@@ -188,7 +192,10 @@ final class GuardModel: ObservableObject {
     }
 
     private func finishCurrentCheck() {
-        if let i = checks.indices.last, checks[i].state == .running { checks[i].state = .ok }
+        if let i = checks.indices.last {
+            checks[i].progress = nil
+            if checks[i].state == .running { checks[i].state = .ok }
+        }
     }
 
     private func parse(_ line: String) {
@@ -205,7 +212,9 @@ final class GuardModel: ObservableObject {
             return
         }
         guard inChecks, let i = checks.indices.last else { return }
-        if line.hasPrefix("   !!") {
+        if line.hasPrefix("   ..  ") {
+            checks[i].progress = String(line.dropFirst(7))
+        } else if line.hasPrefix("   !!") {
             checks[i].state = .warn
         } else if line.hasPrefix("   ok  ") {
             let note = String(line.dropFirst(7))
@@ -230,40 +239,68 @@ final class GuardModel: ObservableObject {
 
     // MARK: Fix
 
+    /// Fixes that touch only your own files run as you: no password, and they keep the app's
+    /// Full Disk Access. macOS blocks admin (root) access to iCloud Drive and other protected
+    /// folders, so only system-level fixes go through the administrator prompt.
+    private func needsAdmin(_ f: Finding) -> Bool {
+        if ["proc", "update", "xprotect"].contains(f.kind) { return true }
+        return !f.path.hasPrefix(home + "/")
+    }
+
     func fixSelected() {
         let chosen = selectedFixable
         guard !busy, !chosen.isEmpty else { return }
-        let file = tempFile("apply")
-        let body = chosen.map { "\($0.kind)\t\($0.path)\t\($0.reason)" }.joined(separator: "\n") + "\n"
-        do { try body.write(to: file, atomically: true, encoding: .utf8) } catch {
-            banner = ("Could not prepare the fix list: \(error.localizedDescription)", false); return
-        }
         phase = .fixing
         banner = nil
         fixLog = ""
-        // Arguments go through `quoted form of`, so paths can't break out of the shell command.
-        let osa = [
-            "-e", "on run argv",
-            "-e", "do shell script \"/bin/bash \" & quoted form of item 1 of argv & \" --apply \" & quoted form of item 2 of argv & \" --user \" & quoted form of item 3 of argv & \" 2>&1\" with prompt \"XCSSET Guard needs your password to fix the selected items.\" with administrator privileges",
-            "-e", "end run",
-            scriptPath, file.path, NSUserName(),
-        ]
-        Runner.run("/usr/bin/osascript", osa, onOutput: { [weak self] s in
-            self?.fixLog += s.replacingOccurrences(of: "\r", with: "\n")
-        }) { [weak self] code in
-            guard let self else { return }
-            try? FileManager.default.removeItem(at: file)
-            if code == 0 {
-                self.banner = ("Fixed \(chosen.count) item(s). Anything removed is in ~/xcsset-quarantine. Restart your Mac when you're done.", true)
-                self.phase = .done
-                self.scan()   // re-scan to confirm
-            } else if self.fixLog.contains("-128") {
-                self.banner = ("Cancelled. Nothing was changed.", false)
-                self.phase = .done
-            } else {
-                self.banner = ("The fix didn't complete. Open Details to see why.", false)
-                self.phase = .done
+        let asUser = chosen.filter { !needsAdmin($0) }
+        let asAdmin = chosen.filter { needsAdmin($0) }
+        runApply(asUser, admin: false) { [weak self] userCode in
+            self?.runApply(asAdmin, admin: true) { adminCode in
+                guard let self else { return }
+                if userCode == 0 && adminCode == 0 {
+                    self.banner = ("Fixed \(chosen.count) item(s). Anything removed is in ~/xcsset-quarantine. Restart your Mac when you're done.", true)
+                    self.phase = .done
+                    self.scan()   // re-scan to confirm
+                } else if adminCode != 0 && self.fixLog.contains("-128") {
+                    self.banner = (asUser.isEmpty ? "Cancelled. Nothing was changed."
+                                   : "Password cancelled: only your own files were fixed. Open Details for what was done.", false)
+                    self.phase = .done
+                } else {
+                    self.banner = ("Some fixes didn't complete. Open Details to see why.", false)
+                    self.phase = .done
+                }
             }
+        }
+    }
+
+    /// Runs `--apply` for these findings, as you or (one password prompt) as administrator.
+    private func runApply(_ items: [Finding], admin: Bool, completion: @escaping (Int32) -> Void) {
+        guard !items.isEmpty else { completion(0); return }
+        let file = tempFile("apply")
+        let body = items.map { "\($0.kind)\t\($0.path)\t\($0.reason)" }.joined(separator: "\n") + "\n"
+        do { try body.write(to: file, atomically: true, encoding: .utf8) } catch {
+            fixLog += "Could not prepare the fix list: \(error.localizedDescription)\n"; completion(-1); return
+        }
+        let exe: String, args: [String]
+        if admin {
+            // Arguments go through `quoted form of`, so paths can't break out of the shell command.
+            exe = "/usr/bin/osascript"
+            args = [
+                "-e", "on run argv",
+                "-e", "do shell script \"/bin/bash \" & quoted form of item 1 of argv & \" --apply \" & quoted form of item 2 of argv & \" --user \" & quoted form of item 3 of argv & \" 2>&1\" with prompt \"XCSSET Guard needs your password to fix the selected system items.\" with administrator privileges",
+                "-e", "end run",
+                scriptPath, file.path, NSUserName(),
+            ]
+        } else {
+            exe = "/bin/bash"
+            args = [scriptPath, "--apply", file.path]
+        }
+        Runner.run(exe, args, env: ["XCSSET_GUARD_APP": "1"], onOutput: { [weak self] s in
+            self?.fixLog += s.replacingOccurrences(of: "\r", with: "\n")
+        }) { code in
+            try? FileManager.default.removeItem(at: file)
+            completion(code)
         }
     }
 
@@ -556,6 +593,9 @@ struct CheckRow: View {
             icon.frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(check.title)
+                if let p = check.progress {
+                    Text(p).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle)
+                }
                 ForEach(check.notes, id: \.self) { n in
                     Text(n).font(.caption).foregroundStyle(.secondary)
                 }

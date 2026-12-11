@@ -16,7 +16,7 @@ Covers XCSSET versions up to **v40** (Unit 42, July 2026).
 
 | # | Check | What it looks for |
 |---|---|---|
-| 0 | Folder access | Desktop, Documents, Downloads and iCloud Drive are readable. If macOS privacy protection blocks one, it's **reported as "not scanned"** instead of silently skipped (see [Full Disk Access](#full-disk-access)) |
+| 0 | Folder access | Desktop, Documents, Downloads, iCloud Drive and iCloud's sync and cache folders are readable. If macOS privacy protection blocks one, it's **reported as "not scanned"** instead of silently skipped (see [Full Disk Access](#full-disk-access)) |
 | 1 | Processes | Fake Terminal/Finder/Reminders/System Settings, apps running from `/tmp`, HackBrowserData, v40 browser backdoors (`chrome_remote`…), browsers started with remote debugging on your normal profile, Perl locking XProtect's database |
 | 2 | Dropped files | Known payload paths (`/tmp/b`, `/tmp/r`, `/tmp/p.app`, `~/.root`, `~/.tr`…) and known malicious SHA-256 hashes |
 | 3 | Fake apps | Copies of system apps placed in `/Applications` |
@@ -26,7 +26,7 @@ Covers XCSSET versions up to **v40** (Unit 42, July 2026).
 | 7 | Preference files | v40's hidden Base64 payload keys |
 | 8 | Dock | Icons that open something outside the Applications folders |
 | 9 | Git hooks | Hooks that download or decode code, including a global `core.hooksPath`. Checks 9–11 cover your home folder **and iCloud Drive** (cloud-only zips are skipped rather than downloaded) |
-| 10 | Xcode projects | Build phases or build settings that decode hidden code (hex/Base64, nested) and run it |
+| 10 | Xcode projects | Build phases or build settings that decode hidden code (hex/Base64, nested) and run it. Also checks iCloud Drive's temporary sync copies (`~/Library/Application Support/CloudDocs/session`) and iCloud's download caches (`~/Library/Caches/CloudKit`), where antivirus alerts often point |
 | 10b | Git history | Infected Xcode projects committed on **any branch**, so they don't come back on the next checkout or clone |
 | 11 | Zipped projects | Infected Xcode projects inside `.zip` files |
 | 12 | macOS protections | Security updates and Rapid Security Responses switched off; outdated XProtect definitions |
@@ -71,8 +71,8 @@ open "build/XCSSET Guard.app"
 Builds with the Swift compiler from the Xcode Command Line Tools. **No Xcode project is involved**, so there is nothing for XCSSET to infect. Drag the app into `/Applications` to keep it.
 
 - **Scan** runs as you, with no password.
-- Tick what you want fixed, then click **Fix Selected**. macOS asks for your password once, and only the ticked items are changed.
-- Findings marked **Fix manually** (tampered apps, infected Git history, Xcode projects, network) need your judgement. The app explains what to do.
+- Tick what you want fixed, then click **Fix Selected**. Fixes to your own files run as you, with no password. macOS asks for your password once only if system items are ticked (processes, system background jobs, update settings). Only the ticked items are changed.
+- Findings marked **Fix manually** (tampered apps, infected Git history, network) need your judgement. The app explains what to do.
 
 ## Full Disk Access
 
@@ -87,11 +87,16 @@ To scan everything, open **System Settings → Privacy & Security → Full Disk 
 
 Locally built apps are only ad hoc signed, so after rebuilding XCSSET Guard you may need to switch its Full Disk Access off and on again.
 
+### Infected projects in iCloud Drive
+
+If your antivirus keeps finding an Xcode project under `~/Library/Application Support/CloudDocs/session/` or `~/Library/Caches/CloudKit/`, that's iCloud downloading an infected project again and again. Quarantining that copy alone doesn't stop it. With Full Disk Access, the scan also finds the project in iCloud Drive itself. Cleaning it there makes iCloud sync the clean version to your other devices. If it still comes back, another Mac on the same Apple Account has it: scan that Mac too.
+
 ## How fixes work
 
 | Finding | Fix |
 |---|---|
-| Files, fake apps, hooks, zips, preference files | Moved to `~/xcsset-quarantine/<date-time>/` under their original path, with a `MANIFEST.tsv` for restoring |
+| Files, fake apps, hooks, zips, preference files, iCloud's temporary sync copies | Moved to `~/xcsset-quarantine/<date-time>/` under their original path, with a `MANIFEST.tsv` for restoring |
+| Xcode projects | Cleaned in place: only the malicious build step is removed (other lines of the same script stay; a build setting holding a payload is emptied). The original `project.pbxproj` is backed up to quarantine first. If it can't be cleaned safely, it's left unchanged |
 | Launch daemons/agents | Unloaded, then quarantined |
 | Shell startup files | Backed up to quarantine, then the `zshrc_aliases` line is removed (other flagged lines are left for you to review) |
 | Processes | Stopped, only if the same process is still running |
