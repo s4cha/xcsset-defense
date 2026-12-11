@@ -1,8 +1,12 @@
-# xcset-defence
+<p align="center"><img src="docs/icon.png" width="128" alt="XCSSET Guard icon"></p>
+
+<h1 align="center">xcset-defence</h1>
 
 Find and clean up leftovers of **XCSSET**, the macOS malware that spreads through Xcode projects, on your own Mac.
 
 It comes as a **shell script** (`xcsset-guard.sh`) and a small **Mac app** (XCSSET Guard) that runs the same script with a simple interface.
+
+![XCSSET Guard](docs/screenshot.png)
 
 > **Scanning changes nothing.** Fixes only happen when you ask for them, and files are **moved to a quarantine folder, never deleted**, so every fix can be undone.
 
